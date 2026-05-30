@@ -1,0 +1,31 @@
+[package]
+name = "agrafal"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "agrafal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agrafal"
+path = "src/main.rs"
+
+[[bin]]
+name = "agrafal-ui"
+path = "src/ui/home.rs"
+
+[features]
+backend = ["tokio/full", "actix-web", "actix-cors"]
+
+[dependencies]
+tokio = { version = "1.52.3", features = ["test-util"] }
+yew = { version = "0.23", features = ["csr"] }
+web-sys = { version = "0.3", features = ["HtmlInputElement", "InputEvent", "KeyboardEvent"] }
+gloo-net = "0.6"
+wasm-bindgen-futures = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+actix-web = { version = "4", optional = true }
+actix-cors = { version = "0.7", optional = true }
+
