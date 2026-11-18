@@ -1,6 +1,7 @@
 pub mod billing;
+pub mod order_pipeline;
 
-use crate::graph::Graph;
+pub use agrafal_engine::{Context, Graph, Node, TaskError, TaskFn, TaskFuture};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -13,6 +14,10 @@ impl WorkflowRegistry {
         let mut registry = HashMap::new();
 
         registry.insert("billing_process".into(), billing::build_billing_workflow());
+        registry.insert(
+            "order_pipeline".into(),
+            order_pipeline::build_order_pipeline_workflow(),
+        );
         Self {
             workflows: registry,
         }

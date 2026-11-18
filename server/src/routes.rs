@@ -1,7 +1,8 @@
 use actix_web::{HttpResponse, Responder, get, post, web};
-use agrafal::workflows::WorkflowRegistry;
+use agrafal_engine::Context;
+use agrafal_workflows::WorkflowRegistry;
 use serde::Serialize;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Serialize)]
 struct NodeInfo {
@@ -13,6 +14,7 @@ struct NodeInfo {
 #[derive(Serialize)]
 struct RunResult {
     executed: Vec<usize>,
+    output: HashMap<String, serde_json::Value>,
 }
 
 #[get("/api/get_workflows")]
@@ -47,6 +49,7 @@ async fn get_nodes(
 #[post("/api/workflows/{workflow}/run")]
 async fn run_workflow(
     path: web::Path<String>,
+    body: Option<web::Json<serde_json::Value>>,
     registry: web::Data<Arc<WorkflowRegistry>>,
 ) -> impl Responder {
     let workflow = path.into_inner();
@@ -54,9 +57,24 @@ async fn run_workflow(
         return HttpResponse::NotFound().finish();
     };
 
+    let ctx = Context::default();
+    if let Some(web::Json(serde_json::Value::Object(map))) = body {
+        for (k, v) in map {
+            ctx.set(k, v);
+        }
+    }
+
     let executed: Vec<usize> = (0..graph.nodes.len()).collect();
-    match graph.execute_all().await {
-        Ok(_) => HttpResponse::Ok().json(RunResult { executed }),
+    match graph.execute_all(ctx.clone()).await {
+        Ok(_) => {
+            let output: HashMap<String, serde_json::Value> = ctx
+                .state
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+
+            HttpResponse::Ok().json(RunResult { executed, output })
+        }
         Err(err) => HttpResponse::InternalServerError().body(err.to_string()),
     }
 }
@@ -64,6 +82,7 @@ async fn run_workflow(
 #[post("/api/workflows/{workflow}/nodes/{node_id}/run")]
 async fn run_node(
     path: web::Path<(String, usize)>,
+    body: Option<web::Json<serde_json::Value>>,
     registry: web::Data<Arc<WorkflowRegistry>>,
 ) -> impl Responder {
     let (workflow, node_id) = path.into_inner();
@@ -75,10 +94,28 @@ async fn run_node(
         return HttpResponse::NotFound().finish();
     }
 
+    let ctx = Context::default();
+
+    // 1. Load any incoming JSON payload into context
+    if let Some(web::Json(serde_json::Value::Object(map))) = body {
+        for (k, v) in map {
+            ctx.set(k, v);
+        }
+    }
+
     let executed = graph.reachable_from(node_id);
 
-    match graph.execute_from(node_id).await {
-        Ok(_) => HttpResponse::Ok().json(RunResult { executed }),
+    // 2. Execute starting from node_id
+    match graph.execute_from(node_id, ctx.clone()).await {
+        Ok(_) => {
+            let output: HashMap<String, serde_json::Value> = ctx
+                .state
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+
+            HttpResponse::Ok().json(RunResult { executed, output })
+        }
         Err(err) => HttpResponse::InternalServerError().body(err.to_string()),
     }
 }

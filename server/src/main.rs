@@ -1,17 +1,10 @@
-#[cfg(feature = "backend")]
 mod routes;
 
-#[cfg(feature = "backend")]
+use actix_cors::Cors;
+use actix_web::{App, HttpServer, web};
+use agrafal_workflows::WorkflowRegistry;
 use std::sync::Arc;
 
-#[cfg(feature = "backend")]
-use actix_cors::Cors;
-#[cfg(feature = "backend")]
-use actix_web::{App, HttpServer, web};
-#[cfg(feature = "backend")]
-use agrafal::workflows::WorkflowRegistry;
-
-#[cfg(feature = "backend")]
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let registry = Arc::new(WorkflowRegistry::new());
@@ -34,7 +27,3 @@ async fn main() -> std::io::Result<()> {
     .run()
     .await
 }
-
-#[cfg(not(feature = "backend"))]
-#[allow(dead_code)]
-fn main() {}

@@ -1,0 +1,13 @@
+[package]
+name = "agrafal-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agrafal-workflows = { workspace = true }
+agrafal-engine = { workspace = true }
+actix-web = { workspace = true }
+actix-cors = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
