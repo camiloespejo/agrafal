@@ -3,11 +3,23 @@ name = "agrafal-server"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+postgres = ["agrafal-store/postgres"]
+influxdb = ["agrafal-engine/influxdb"]
+
 [dependencies]
 agrafal-workflows = { workspace = true }
 agrafal-engine = { workspace = true }
+agrafal-store = { workspace = true }
 actix-web = { workspace = true }
 actix-cors = { workspace = true }
+bytes = "1.11.1"
+dashmap = "6.2.1"
+dotenvy = "0.15.7"
+futures-util = "0.3.32"
 tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
