@@ -6,6 +6,7 @@ edition.workspace = true
 [features]
 default = []
 postgres = ["agrafal-store/postgres"]
+s3 = ["agrafal-store/s3"]
 influxdb = ["agrafal-engine/influxdb"]
 
 [dependencies]

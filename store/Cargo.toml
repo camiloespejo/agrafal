@@ -6,9 +6,12 @@ edition.workspace = true
 [features]
 default = []
 postgres = ["dep:sqlx"]
+s3 = ["dep:object_store", "dep:futures-util"]
 
 [dependencies]
 agrafal-engine = { workspace = true }
+futures-util = { version = "0.3.32", optional = true }
+object_store = { version = "0.12", default-features = false, features = ["aws"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [

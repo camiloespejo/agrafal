@@ -3,8 +3,9 @@ use crate::traits::StoreFuture;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
 
 /// Compact Claim-Check pointer stored in [`agrafal_engine::Context`] instead of raw bulk bytes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16,8 +17,17 @@ pub struct ArtifactRef {
     pub checksum_fnv64: String,
 }
 
+/// Lightweight object listing metadata returned by [`ArtifactStore::list`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArtifactMeta {
+    pub key: String,
+    pub uri: String,
+    pub size_bytes: u64,
+    pub last_modified_ms: Option<u64>,
+}
+
 /// Minimal object-safe artifact store for Claim-Check bulk data payloads
-/// (local filesystem for dev/single-node, swappable to S3/MinIO/GCS in production).
+/// (local filesystem for dev/single-node, S3/MinIO/R2 via `--features s3`).
 pub trait ArtifactStore: Send + Sync + 'static {
     fn put<'a>(
         &'a self,
@@ -31,6 +41,9 @@ pub trait ArtifactStore: Send + Sync + 'static {
     fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, bool>;
 
     fn exists<'a>(&'a self, key: &'a str) -> StoreFuture<'a, bool>;
+
+    /// Lists artifacts whose keys begin with `prefix` (use `""` to list all), sorted by key.
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ArtifactMeta>>;
 }
 
 /// In-memory [`ArtifactStore`] for deterministic unit tests.
@@ -107,6 +120,26 @@ impl ArtifactStore for InMemoryArtifactStore {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&key))
+        })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ArtifactMeta>> {
+        let prefix = prefix.to_string();
+        Box::pin(async move {
+            validate_artifact_prefix(&prefix)?;
+            let guard = self.blobs.read().unwrap_or_else(|e| e.into_inner());
+            let mut items: Vec<ArtifactMeta> = guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, v)| ArtifactMeta {
+                    key: k.clone(),
+                    uri: format!("mem://{k}"),
+                    size_bytes: v.len() as u64,
+                    last_modified_ms: None,
+                })
+                .collect();
+            items.sort_by(|a, b| a.key.cmp(&b.key));
+            Ok(items)
         })
     }
 }
@@ -227,21 +260,88 @@ impl ArtifactStore for LocalArtifactStore {
             Ok(path.exists())
         })
     }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ArtifactMeta>> {
+        let root = self.root_dir.clone();
+        let prefix = prefix.to_string();
+        Box::pin(async move {
+            validate_artifact_prefix(&prefix)?;
+            tokio::task::spawn_blocking(move || -> Result<Vec<ArtifactMeta>, StoreError> {
+                if !root.exists() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                collect_local_files(&root, &root, &prefix, &mut out)?;
+                out.sort_by(|a, b| a.key.cmp(&b.key));
+                Ok(out)
+            })
+            .await
+            .map_err(|err| StoreError::Backend {
+                message: format!("Artifact list task failed: {err}"),
+            })?
+        })
+    }
 }
 
-fn validate_artifact_key(key: &str) -> Result<(), StoreError> {
+fn collect_local_files(
+    root: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<ArtifactMeta>,
+) -> Result<(), StoreError> {
+    for entry in fs::read_dir(dir).map_err(map_io_err)? {
+        let entry = entry.map_err(map_io_err)?;
+        let path = entry.path();
+        let meta = entry.metadata().map_err(map_io_err)?;
+        if meta.is_dir() {
+            collect_local_files(root, &path, prefix, out)?;
+        } else if meta.is_file() {
+            // Skip in-flight atomic temp files
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.') && n.contains(".tmp."))
+            {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let key = rel.to_string_lossy().replace('\\', "/");
+                if key.starts_with(prefix) {
+                    let last_modified_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .and_then(|d| u64::try_from(d.as_millis()).ok());
+                    out.push(ArtifactMeta {
+                        key,
+                        uri: format!("file://{}", path.to_string_lossy()),
+                        size_bytes: meta.len(),
+                        last_modified_ms,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_artifact_key(key: &str) -> Result<(), StoreError> {
     if key.trim().is_empty() {
         return Err(StoreError::Backend {
             message: "Artifact key cannot be empty".to_string(),
         });
     }
-    let path = Path::new(key);
+    validate_artifact_prefix(key)
+}
+
+pub(crate) fn validate_artifact_prefix(prefix: &str) -> Result<(), StoreError> {
+    let path = Path::new(prefix);
     for comp in path.components() {
         match comp {
             Component::Normal(_) => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
                 return Err(StoreError::Backend {
-                    message: format!("Invalid artifact key '{key}': path traversal not allowed"),
+                    message: format!("Invalid artifact path '{prefix}': path traversal not allowed"),
                 });
             }
         }
@@ -249,7 +349,7 @@ fn validate_artifact_key(key: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn fnv1a_64_hex(bytes: &[u8]) -> String {
+pub(crate) fn fnv1a_64_hex(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);

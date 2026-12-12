@@ -173,6 +173,12 @@ async fn test_artifact_stores_put_get_delete_and_reject_traversal() {
         .put("runs/r1/flagged.ndjson", "application/x-ndjson", b"{\"a\":1}\n".to_vec())
         .await
         .unwrap();
+    mem.put("runs/r1/summary.json", "application/json", b"{}".to_vec())
+        .await
+        .unwrap();
+    mem.put("runs/r2/other.json", "application/json", b"{}".to_vec())
+        .await
+        .unwrap();
     assert_eq!(r.uri, "mem://runs/r1/flagged.ndjson");
     assert_eq!(r.size_bytes, 8);
     assert!(mem.exists("runs/r1/flagged.ndjson").await.unwrap());
@@ -180,6 +186,12 @@ async fn test_artifact_stores_put_get_delete_and_reject_traversal() {
         mem.get("runs/r1/flagged.ndjson").await.unwrap().as_deref(),
         Some(b"{\"a\":1}\n".as_slice())
     );
+    let mem_listed = mem.list("runs/r1/").await.unwrap();
+    assert_eq!(
+        mem_listed.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+        vec!["runs/r1/flagged.ndjson", "runs/r1/summary.json"]
+    );
+    assert!(mem.list("../escape").await.is_err());
     assert!(mem.delete("runs/r1/flagged.ndjson").await.unwrap());
     assert!(!mem.exists("runs/r1/flagged.ndjson").await.unwrap());
 
@@ -189,16 +201,30 @@ async fn test_artifact_stores_put_get_delete_and_reject_traversal() {
         .put("batch/quarantine.ndjson", "application/x-ndjson", b"bad\n".to_vec())
         .await
         .unwrap();
+    local
+        .put("batch/clean.ndjson", "application/x-ndjson", b"ok\n".to_vec())
+        .await
+        .unwrap();
+    local
+        .put("other/file.txt", "text/plain", b"x".to_vec())
+        .await
+        .unwrap();
     assert!(local_ref.uri.starts_with("file://"));
     assert_eq!(local_ref.size_bytes, 4);
     assert_eq!(
         local.get("batch/quarantine.ndjson").await.unwrap().as_deref(),
         Some(b"bad\n".as_slice())
     );
+    let local_listed = local.list("batch/").await.unwrap();
+    assert_eq!(
+        local_listed.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+        vec!["batch/clean.ndjson", "batch/quarantine.ndjson"]
+    );
 
     // Path traversal must be rejected
     assert!(local.put("../escape.txt", "text/plain", b"x".to_vec()).await.is_err());
     assert!(local.get("/etc/passwd").await.is_err());
+    assert!(local.list("../").await.is_err());
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -316,4 +342,111 @@ async fn test_postgres_state_store_contract_if_database_url_set() {
         .expect("connect to Postgres");
     store.migrate().await.expect("run migrations");
     run_store_contract_suite(Arc::new(store)).await;
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn test_s3_config_redacts_secret_and_enables_http_for_local_endpoint() {
+    let cfg = crate::S3Config::new("data-lake")
+        .with_prefix("/raw/events/")
+        .with_region("us-east-1")
+        .with_endpoint("http://127.0.0.1:9000")
+        .with_credentials("AKIAEXAMPLE", "super-secret-value-123");
+
+    assert_eq!(cfg.prefix.as_deref(), Some("raw/events"));
+    assert!(cfg.allow_http);
+
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("super-secret-value-123"));
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn test_s3_artifact_store_operations_with_in_memory_backend() {
+    let backend = Arc::new(object_store::memory::InMemory::new());
+    let store = crate::S3ArtifactStore::from_object_store(
+        "analytics-bucket",
+        Some("/raw/".to_string()),
+        backend,
+    );
+
+    assert_eq!(store.bucket(), "analytics-bucket");
+    assert_eq!(store.prefix(), Some("raw"));
+
+    let put_ref = store
+        .put("2026/part-01.csv", "text/csv", b"id,amount\n1,42\n".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(put_ref.uri, "s3://analytics-bucket/raw/2026/part-01.csv");
+    assert_eq!(put_ref.key, "2026/part-01.csv");
+    assert_eq!(put_ref.size_bytes, 15);
+
+    store
+        .put("2026/part-02.csv", "text/csv", b"id,amount\n2,99\n".to_vec())
+        .await
+        .unwrap();
+    store
+        .put("2026/summary.json", "application/json", b"{}".to_vec())
+        .await
+        .unwrap();
+    store
+        .put("2025/archive.csv", "text/csv", b"old".to_vec())
+        .await
+        .unwrap();
+
+    assert!(store.exists("2026/part-01.csv").await.unwrap());
+    assert!(!store.exists("2026/missing.csv").await.unwrap());
+    assert_eq!(
+        store.get_string("2026/part-01.csv").await.unwrap().as_deref(),
+        Some("id,amount\n1,42\n")
+    );
+    assert!(store.get("2026/missing.csv").await.unwrap().is_none());
+
+    // Directory prefix listing strips configured base prefix
+    let year_files = store.list("2026/").await.unwrap();
+    assert_eq!(
+        year_files.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+        vec!["2026/part-01.csv", "2026/part-02.csv", "2026/summary.json"]
+    );
+    assert_eq!(
+        year_files[0].uri,
+        "s3://analytics-bucket/raw/2026/part-01.csv"
+    );
+
+    // Partial filename prefix listing matches InMemory/Local semantics
+    let part_files = store.list("2026/part-").await.unwrap();
+    assert_eq!(
+        part_files.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+        vec!["2026/part-01.csv", "2026/part-02.csv"]
+    );
+
+    // Path traversal rejected
+    assert!(store.get("../secret").await.is_err());
+    assert!(store.list("../").await.is_err());
+
+    // Delete works and second delete returns false
+    assert!(store.delete("2026/part-01.csv").await.unwrap());
+    assert!(!store.delete("2026/part-01.csv").await.unwrap());
+    assert!(!store.exists("2026/part-01.csv").await.unwrap());
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn test_s3_artifact_store_live_if_bucket_set() {
+    if std::env::var("AGRAFAL_S3_BUCKET").is_err() {
+        return;
+    }
+    let store = crate::S3ArtifactStore::from_env().expect("build S3ArtifactStore from env");
+    let key = format!("agrafal-smoke/{}.txt", RunId::generate());
+    let put_ref = store
+        .put(&key, "text/plain", b"agrafal-s3-ok".to_vec())
+        .await
+        .expect("put to S3");
+    assert!(put_ref.uri.starts_with("s3://"));
+    assert_eq!(
+        store.get_string(&key).await.expect("get from S3").as_deref(),
+        Some("agrafal-s3-ok")
+    );
+    assert!(store.delete(&key).await.expect("delete from S3"));
 }

@@ -22,7 +22,7 @@ agrafal/
 | Crate / Folder | Responsibility |
 | :--- | :--- |
 | **`engine/`** | Pure DAG core: cycle/edge validation, concurrent Tokio `JoinSet` execution, `RetryPolicy` with jitter, `FailureStrategy`, `JoinPolicy`, conditional edges, checkpoint/resume, and `ExecutionObserver` (optional `--features influxdb`). |
-| **`store/`** | Object-safe `StateStore` (`InMemoryStateStore` by default; `PostgresStateStore` via `--features postgres`), delta JSONB checkpointing, `ArtifactStore`, `workflow_watermarks`, and SQL migrations. |
+| **`store/`** | Object-safe `StateStore` (`InMemoryStateStore` by default; `PostgresStateStore` via `--features postgres`), delta JSONB checkpointing, `ArtifactStore` (`InMemory`, `Local`, and `S3ArtifactStore` via `--features s3`), `workflow_watermarks`, and SQL migrations. |
 | **`workflows/`** | Example DAGs (`ci_release_pipeline`, `customer_onboarding`, `feature_showcase`, `fraud_screening`, `report_generation`, `webhook_fanout`) and `WorkflowRegistry`. |
 | **`server/`** | HTTP control plane (`127.0.0.1:8081`), async `202 Accepted` run queue, live SSE streaming, cancel/resume endpoints, and graceful shutdown. |
 | **`web/`** | Svelte 5 dashboard (`http://localhost:5173`) showing live DAG graphs, node statuses, context snapshots, SSE events, and server health. |
@@ -147,6 +147,25 @@ cargo test --workspace
 ```
 
 Your new workflow immediately appears in the sidebar at `http://localhost:5173` (with your default JSON preset ready to trigger) and under `GET /api/workflows`.
+
+### Reading & Writing S3 Data (`--features s3`)
+
+`agrafal-store` includes an optional `S3ArtifactStore` (powered by Apache's `object_store` crate) that works with **AWS S3, MinIO, Cloudflare R2, and DigitalOcean Spaces** using standard AWS credentials or IAM roles. Enable `agrafal-store = { workspace = true, features = ["s3"] }` and keep bulk payloads in S3 while storing only lightweight `ArtifactRef` (`s3://bucket/key`) pointers in `Context`:
+
+```rust
+use agrafal_store::{ArtifactStore, S3ArtifactStore};
+
+// Reads AGRAFAL_S3_BUCKET, AWS_REGION, AWS_ACCESS_KEY_ID / IAM role, optional AWS_ENDPOINT_URL
+let s3 = S3ArtifactStore::from_env()?;
+
+// List objects under a prefix, read one, and write processed output back
+let files = s3.list("incoming/2026/").await?;
+if let Some(first) = files.first() {
+    let raw_bytes = s3.get(&first.key).await?.unwrap_or_default();
+    let out_ref = s3.put("processed/latest.json", "application/json", raw_bytes).await?;
+    ctx.set("output_artifact", &out_ref); // stores compact s3://... pointer in Context
+}
+```
 
 ---
 
