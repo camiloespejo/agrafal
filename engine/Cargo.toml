@@ -3,16 +3,26 @@ name = "agrafal-engine"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+influxdb = ["dep:reqwest"]
+
 [dependencies]
 dashmap = "6.2.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = [
     "sync",
     "rt",
-    "rt-multi-thread",
-    "macros",
     "time",
-    "test-util",
 ] }
 tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "macros",
+    "test-util",
+] }

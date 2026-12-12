@@ -1,161 +1,466 @@
-use std::collections::{HashSet, VecDeque};
-use std::error::Error;
+use crate::builder::NodeBuilder;
+use crate::context::Context;
+use crate::error::{TaskError, ValidationError};
+use crate::node::{
+    Edge, EdgePredicate, FailureStrategy, JoinPolicy, Node, NodeId, RetryPolicy, TaskFn,
+};
+use crate::observer::ExecutionObserver;
+#[cfg(feature = "influxdb")]
+use crate::telemetry::InfluxClient;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
-pub type TaskError = Box<dyn Error + Send + Sync>;
-pub type TaskFuture = Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>;
-pub type TaskFn = Arc<dyn Fn(Context) -> TaskFuture + Send + Sync + 'static>;
-
-/// Validation errors indicating structural violations in the DAG.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ValidationError {
-    IndexOutOfBounds { index: usize, total_nodes: usize },
-    SelfLoop { node: usize },
-    DuplicateEdge { from: usize, to: usize },
-    CycleDetected { cyclic_nodes: Vec<usize> },
-}
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ValidationError::IndexOutOfBounds { index, total_nodes } => {
-                write!(
-                    f,
-                    "Node index {index} is out of bounds (total nodes: {total_nodes})"
-                )
-            }
-            ValidationError::SelfLoop { node } => {
-                write!(f, "Self-loop detected on node index {node}")
-            }
-            ValidationError::DuplicateEdge { from, to } => {
-                write!(f, "Duplicate edge detected from node {from} to node {to}")
-            }
-            ValidationError::CycleDetected { cyclic_nodes } => {
-                write!(
-                    f,
-                    "Cycle detected in directed graph among nodes: {cyclic_nodes:?}"
-                )
-            }
-        }
-    }
-}
-
-impl Error for ValidationError {}
-
-/// Node struct representing a single node in a graph.
-/// Each node contains a function to execute, its adjacency list, and in-degree count.
-pub struct Node {
-    pub name: String,
-    pub description: String,
-    pub func: TaskFn,
-    pub adjacent: Vec<usize>,
-    pub in_degree: usize,
-}
-
-#[derive(Clone)]
-pub struct Context {
-    pub state: Arc<dashmap::DashMap<String, serde_json::Value>>,
-    pub cancellation_token: CancellationToken,
-}
-
-impl Default for Context {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Context {
-    pub fn new() -> Self {
-        Self {
-            state: Arc::new(dashmap::DashMap::new()),
-            cancellation_token: CancellationToken::new(),
-        }
-    }
-
-    pub fn with_cancellation_token(token: CancellationToken) -> Self {
-        Self {
-            state: Arc::new(dashmap::DashMap::new()),
-            cancellation_token: token,
-        }
-    }
-
-    pub fn set<T: serde::Serialize>(&self, key: impl Into<String>, value: T) {
-        if let Ok(val) = serde_json::to_value(value) {
-            self.state.insert(key.into(), val);
-        }
-    }
-
-    pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
-        self.state
-            .get(key)
-            .and_then(|val| serde_json::from_value(val.clone()).ok())
-    }
-
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.state.contains_key(key)
-    }
-
-    /// Triggers cancellation across all tasks sharing this context.
-    pub fn cancel(&self) {
-        self.cancellation_token.cancel();
-    }
-
-    /// Checks if cancellation has been requested.
-    pub fn is_cancelled(&self) -> bool {
-        self.cancellation_token.is_cancelled()
-    }
-
-    /// Returns a clone of the cancellation token for explicit awaiting.
-    pub fn token(&self) -> CancellationToken {
-        self.cancellation_token.clone()
-    }
-}
-
-/// Graph struct representing a directed acyclic collection of executable tasks.
-#[derive(Default)]
+/// Directed acyclic collection of executable asynchronous tasks.
+#[derive(Default, Clone)]
 pub struct Graph {
-    pub id: String,
-    pub nodes: Vec<Node>,
+    pub(crate) id: String,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) node_indices: HashMap<NodeId, usize>,
+    pub(crate) observers: Vec<Arc<dyn ExecutionObserver>>,
+}
+
+impl fmt::Debug for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Graph")
+            .field("id", &self.id)
+            .field("node_count", &self.nodes.len())
+            .field("nodes", &self.nodes)
+            .field("observer_count", &self.observers.len())
+            .finish()
+    }
 }
 
 impl Graph {
     /// Creates a new empty graph.
-    pub fn new(id: String) -> Self {
+    pub fn new(id: impl Into<String>) -> Self {
         Graph {
-            id,
+            id: id.into(),
             nodes: Vec::new(),
+            node_indices: HashMap::new(),
+            observers: Vec::new(),
         }
     }
 
-    /// Adds an async node to the graph.
-    pub fn add_node<F, Fut>(&mut self, name: String, description: String, func: F) -> usize
+    /// Returns the graph's workflow identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns a read-only slice of all registered nodes.
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// Returns the total number of registered nodes.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` if the graph contains no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Looks up a node by its internal index.
+    pub fn get_node_by_index(&self, index: usize) -> Option<&Node> {
+        self.nodes.get(index)
+    }
+
+    /// Looks up a node by its string identifier.
+    pub fn get_node(&self, id: &str) -> Option<&Node> {
+        self.node_indices.get(id).and_then(|&idx| self.nodes.get(idx))
+    }
+
+    /// Looks up the internal index of a node by its identifier.
+    pub fn get_node_index(&self, id: impl AsRef<str>) -> Option<usize> {
+        self.node_indices.get(id.as_ref()).copied()
+    }
+
+    /// Attaches an [`ExecutionObserver`] to receive lifecycle events for all runs of this graph.
+    pub fn with_observer(mut self, observer: impl ExecutionObserver) -> Self {
+        self.observers.push(Arc::new(observer));
+        self
+    }
+
+    /// Registers a shared [`ExecutionObserver`] on this graph.
+    pub fn add_observer(&mut self, observer: Arc<dyn ExecutionObserver>) {
+        self.observers.push(observer);
+    }
+
+    /// Returns all observers attached to this graph.
+    pub fn observers(&self) -> &[Arc<dyn ExecutionObserver>] {
+        &self.observers
+    }
+
+    /// Attaches an InfluxDB client to this graph for automated telemetry and metrics emission.
+    #[cfg(feature = "influxdb")]
+    pub fn with_influx(mut self, client: InfluxClient) -> Self {
+        self.observers.push(Arc::new(client));
+        self
+    }
+
+    /// Registers an InfluxDB client observer on this graph.
+    #[cfg(feature = "influxdb")]
+    pub fn set_influx(&mut self, client: InfluxClient) {
+        self.observers.push(Arc::new(client));
+    }
+
+    /// Starts building a node using the fluent builder pattern.
+    ///
+    /// # Example
+    /// ```rust
+    /// use agrafal_engine::{Graph, RetryPolicy, FailureStrategy};
+    /// let mut graph = Graph::new("demo");
+    /// graph.build_node("charge_card")
+    ///     .name("Stripe Charge")
+    ///     .description("Charges the user credit card")
+    ///     .retry_policy(RetryPolicy::default())
+    ///     .failure_strategy(FailureStrategy::ContinueOnError)
+    ///     .run(|_ctx| async move { Ok(()) })
+    ///     .unwrap();
+    /// ```
+    pub fn build_node(&mut self, id: impl Into<NodeId>) -> NodeBuilder<'_> {
+        NodeBuilder::new(self, id)
+    }
+
+    /// Alias for [`build_node`](Self::build_node).
+    pub fn node(&mut self, id: impl Into<NodeId>) -> NodeBuilder<'_> {
+        self.build_node(id)
+    }
+
+    /// Adds an async node to the graph using its name as the unique `NodeId`.
+    pub fn add_node<F, Fut>(
+        &mut self,
+        name: String,
+        description: String,
+        func: F,
+    ) -> Result<usize, ValidationError>
     where
         F: Fn(Context) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<(), TaskError>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), TaskError>> + Send + 'static,
     {
+        let id = NodeId::new(&name);
+        self.add_node_internal(
+            id,
+            name,
+            description,
+            func,
+            None,
+            FailureStrategy::default(),
+            JoinPolicy::default(),
+            None,
+        )
+    }
+
+    /// Adds an async node with an explicit unique `NodeId`.
+    pub fn add_node_with_id<F, Fut>(
+        &mut self,
+        id: impl Into<NodeId>,
+        name: String,
+        description: String,
+        func: F,
+    ) -> Result<usize, ValidationError>
+    where
+        F: Fn(Context) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), TaskError>> + Send + 'static,
+    {
+        self.add_node_internal(
+            id.into(),
+            name,
+            description,
+            func,
+            None,
+            FailureStrategy::default(),
+            JoinPolicy::default(),
+            None,
+        )
+    }
+
+    /// Adds a node with a configured [`RetryPolicy`], using its name as the unique `NodeId`.
+    pub fn add_node_with_retry<F, Fut>(
+        &mut self,
+        name: String,
+        description: String,
+        retry_policy: RetryPolicy,
+        func: F,
+    ) -> Result<usize, ValidationError>
+    where
+        F: Fn(Context) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), TaskError>> + Send + 'static,
+    {
+        let id = NodeId::new(&name);
+        self.add_node_internal(
+            id,
+            name,
+            description,
+            func,
+            Some(retry_policy),
+            FailureStrategy::default(),
+            JoinPolicy::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_node_internal<F, Fut>(
+        &mut self,
+        id: NodeId,
+        name: String,
+        description: String,
+        func: F,
+        retry_policy: Option<RetryPolicy>,
+        failure_strategy: FailureStrategy,
+        join_policy: JoinPolicy,
+        timeout: Option<Duration>,
+    ) -> Result<usize, ValidationError>
+    where
+        F: Fn(Context) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), TaskError>> + Send + 'static,
+    {
+        if self.node_indices.contains_key(&id) {
+            return Err(ValidationError::DuplicateNodeId {
+                id: id.into_inner(),
+            });
+        }
+
         let index = self.nodes.len();
         let wrapped_func: TaskFn = Arc::new(move |ctx| Box::pin(func(ctx)));
 
+        self.node_indices.insert(id.clone(), index);
         self.nodes.push(Node {
+            id,
             name,
             description,
             func: wrapped_func,
             adjacent: Vec::new(),
             in_degree: 0,
+            retry_policy,
+            failure_strategy,
+            join_policy,
+            timeout,
         });
-        index
+        Ok(index)
     }
 
-    /// Attempts to add a directed edge from one node to another with strict validation.
-    /// Returns an error if the edge has out-of-bounds endpoints, is a self-loop, or is a duplicate.
+    pub(crate) fn resolve_node_index(&self, id: &str) -> Result<usize, ValidationError> {
+        self.node_indices
+            .get(id)
+            .copied()
+            .ok_or_else(|| ValidationError::NodeNotFound { id: id.to_string() })
+    }
+
+    /// Sets or updates the retry policy for a node by its internal index.
+    pub fn set_retry_policy(
+        &mut self,
+        index: usize,
+        policy: RetryPolicy,
+    ) -> Result<(), ValidationError> {
+        let total_nodes = self.nodes.len();
+        let node = self
+            .nodes
+            .get_mut(index)
+            .ok_or(ValidationError::IndexOutOfBounds { index, total_nodes })?;
+        node.retry_policy = Some(policy);
+        Ok(())
+    }
+
+    /// Sets or updates the retry policy for a node by its identifier.
+    pub fn set_retry_policy_by_id(
+        &mut self,
+        id: impl AsRef<str>,
+        policy: RetryPolicy,
+    ) -> Result<(), ValidationError> {
+        let index = self.resolve_node_index(id.as_ref())?;
+        self.set_retry_policy(index, policy)
+    }
+
+    /// Sets the failure strategy for a node by its internal index.
+    pub fn set_failure_strategy(
+        &mut self,
+        index: usize,
+        strategy: FailureStrategy,
+    ) -> Result<(), ValidationError> {
+        let total_nodes = self.nodes.len();
+        let node = self
+            .nodes
+            .get_mut(index)
+            .ok_or(ValidationError::IndexOutOfBounds { index, total_nodes })?;
+        node.failure_strategy = strategy;
+        Ok(())
+    }
+
+    /// Sets the failure strategy for a node by its identifier.
+    pub fn set_failure_strategy_by_id(
+        &mut self,
+        id: impl AsRef<str>,
+        strategy: FailureStrategy,
+    ) -> Result<(), ValidationError> {
+        let index = self.resolve_node_index(id.as_ref())?;
+        self.set_failure_strategy(index, strategy)
+    }
+
+    /// Sets the convergence join policy for a node by its internal index.
+    pub fn set_join_policy(
+        &mut self,
+        index: usize,
+        policy: JoinPolicy,
+    ) -> Result<(), ValidationError> {
+        let total_nodes = self.nodes.len();
+        let node = self
+            .nodes
+            .get_mut(index)
+            .ok_or(ValidationError::IndexOutOfBounds { index, total_nodes })?;
+        node.join_policy = policy;
+        Ok(())
+    }
+
+    /// Sets the convergence join policy for a node by its identifier.
+    pub fn set_join_policy_by_id(
+        &mut self,
+        id: impl AsRef<str>,
+        policy: JoinPolicy,
+    ) -> Result<(), ValidationError> {
+        let index = self.resolve_node_index(id.as_ref())?;
+        self.set_join_policy(index, policy)
+    }
+
+    /// Sets a per-attempt timeout for a node by its internal index.
+    pub fn set_node_timeout(
+        &mut self,
+        index: usize,
+        timeout: Option<Duration>,
+    ) -> Result<(), ValidationError> {
+        let total_nodes = self.nodes.len();
+        let node = self
+            .nodes
+            .get_mut(index)
+            .ok_or(ValidationError::IndexOutOfBounds { index, total_nodes })?;
+        node.timeout = timeout;
+        Ok(())
+    }
+
+    /// Sets a per-attempt timeout for a node by its identifier.
+    pub fn set_node_timeout_by_id(
+        &mut self,
+        id: impl AsRef<str>,
+        timeout: Option<Duration>,
+    ) -> Result<(), ValidationError> {
+        let index = self.resolve_node_index(id.as_ref())?;
+        self.set_node_timeout(index, timeout)
+    }
+
+    /// Connects a sequence of nodes into a linear chain (`ids[0] -> ids[1] -> ...`).
+    pub fn chain<I, S>(&mut self, ids: I) -> Result<(), ValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let resolved: Vec<usize> = ids
+            .into_iter()
+            .map(|id| self.resolve_node_index(id.as_ref()))
+            .collect::<Result<_, _>>()?;
+        for pair in resolved.windows(2) {
+            self.try_add_edge(pair[0], pair[1])?;
+        }
+        Ok(())
+    }
+
+    /// Connects a single source node to multiple target nodes (`from -> target` for each target).
+    pub fn fan_out<I, S>(&mut self, from: impl AsRef<str>, targets: I) -> Result<(), ValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let from_idx = self.resolve_node_index(from.as_ref())?;
+        let target_indices: Vec<usize> = targets
+            .into_iter()
+            .map(|id| self.resolve_node_index(id.as_ref()))
+            .collect::<Result<_, _>>()?;
+        for to_idx in target_indices {
+            self.try_add_edge(from_idx, to_idx)?;
+        }
+        Ok(())
+    }
+
+    /// Connects multiple source nodes into a single convergence node (`source -> to` for each source).
+    pub fn fan_in<I, S>(&mut self, sources: I, to: impl AsRef<str>) -> Result<(), ValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let to_idx = self.resolve_node_index(to.as_ref())?;
+        let source_indices: Vec<usize> = sources
+            .into_iter()
+            .map(|id| self.resolve_node_index(id.as_ref()))
+            .collect::<Result<_, _>>()?;
+        for from_idx in source_indices {
+            self.try_add_edge(from_idx, to_idx)?;
+        }
+        Ok(())
+    }
+
+    /// Attempts to add an unconditional directed edge using semantic node identifiers.
+    pub fn try_add_edge_by_id(
+        &mut self,
+        from_id: impl AsRef<str>,
+        to_id: impl AsRef<str>,
+    ) -> Result<(), ValidationError> {
+        let from_idx = self.resolve_node_index(from_id.as_ref())?;
+        let to_idx = self.resolve_node_index(to_id.as_ref())?;
+        self.try_add_edge(from_idx, to_idx)
+    }
+
+    /// Attempts to add an unconditional directed edge from one node to another with strict validation.
     pub fn try_add_edge(&mut self, from: usize, to: usize) -> Result<(), ValidationError> {
+        self.try_add_edge_internal(from, to, None)
+    }
+
+    /// Attempts to add a conditional directed edge from one node to another.
+    /// The transition to `to` only activates if `condition(&Context)` evaluates to `true`.
+    pub fn try_add_conditional_edge<F>(
+        &mut self,
+        from: usize,
+        to: usize,
+        condition: F,
+    ) -> Result<(), ValidationError>
+    where
+        F: Fn(&Context) -> bool + Send + Sync + 'static,
+    {
+        self.try_add_edge_internal(from, to, Some(Arc::new(condition)))
+    }
+
+    /// Attempts to add a conditional directed edge using semantic node identifiers.
+    pub fn try_add_conditional_edge_by_id<F>(
+        &mut self,
+        from_id: impl AsRef<str>,
+        to_id: impl AsRef<str>,
+        condition: F,
+    ) -> Result<(), ValidationError>
+    where
+        F: Fn(&Context) -> bool + Send + Sync + 'static,
+    {
+        let from_idx = self.resolve_node_index(from_id.as_ref())?;
+        let to_idx = self.resolve_node_index(to_id.as_ref())?;
+        self.try_add_conditional_edge(from_idx, to_idx, condition)
+    }
+
+    pub(crate) fn try_add_edge_boxed(
+        &mut self,
+        from: usize,
+        to: usize,
+        condition: Option<EdgePredicate>,
+    ) -> Result<(), ValidationError> {
+        self.try_add_edge_internal(from, to, condition)
+    }
+
+    fn try_add_edge_internal(
+        &mut self,
+        from: usize,
+        to: usize,
+        condition: Option<EdgePredicate>,
+    ) -> Result<(), ValidationError> {
         let total = self.nodes.len();
         if from >= total {
             return Err(ValidationError::IndexOutOfBounds {
@@ -172,32 +477,39 @@ impl Graph {
         if from == to {
             return Err(ValidationError::SelfLoop { node: from });
         }
-        if self.nodes[from].adjacent.contains(&to) {
+        if self.nodes[from].adjacent.iter().any(|e| e.target == to) {
             return Err(ValidationError::DuplicateEdge { from, to });
         }
 
-        self.nodes[from].adjacent.push(to);
+        let edge = match condition {
+            Some(cond) => Edge::conditional(to, cond),
+            None => Edge::new(to),
+        };
+
+        self.nodes[from].adjacent.push(edge);
         self.nodes[to].in_degree += 1;
         Ok(())
     }
 
-    /// Validates the graph structure to guarantee directed acyclic graph (DAG) invariants.
-    ///
-    /// Verifies that:
-    /// 1. Node indices in adjacency lists are within bounds.
-    /// 2. There are no self-loops.
-    /// 3. There are no duplicate edges.
-    /// 4. The graph contains no cycles (using Kahn's algorithm for topological sorting).
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    /// Validates the graph structure and returns a topological ordering of node indices.
+    pub fn topological_order(&self) -> Result<Vec<usize>, ValidationError> {
         let total = self.nodes.len();
         if total == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
-        // Verify bounds, self-loops, and duplicate edges
+        // Verify unique node IDs, bounds, self-loops, and duplicate edges
+        let mut seen_ids = HashSet::with_capacity(total);
         for (from, node) in self.nodes.iter().enumerate() {
-            let mut seen = HashSet::new();
-            for &to in &node.adjacent {
+            if !seen_ids.insert(&node.id) {
+                return Err(ValidationError::DuplicateNodeId {
+                    id: node.id.as_str().to_string(),
+                });
+            }
+
+            let mut seen_targets = HashSet::new();
+            for edge in &node.adjacent {
+                let to = edge.target;
                 if to >= total {
                     return Err(ValidationError::IndexOutOfBounds {
                         index: to,
@@ -207,7 +519,7 @@ impl Graph {
                 if to == from {
                     return Err(ValidationError::SelfLoop { node: from });
                 }
-                if !seen.insert(to) {
+                if !seen_targets.insert(to) {
                     return Err(ValidationError::DuplicateEdge { from, to });
                 }
             }
@@ -216,8 +528,8 @@ impl Graph {
         // Recompute in-degrees to verify acyclicity via Kahn's algorithm
         let mut in_degrees = vec![0; total];
         for node in &self.nodes {
-            for &to in &node.adjacent {
-                in_degrees[to] += 1;
+            for edge in &node.adjacent {
+                in_degrees[edge.target] += 1;
             }
         }
 
@@ -228,10 +540,11 @@ impl Graph {
             }
         }
 
-        let mut visited_count = 0;
+        let mut order = Vec::with_capacity(total);
         while let Some(curr) = queue.pop_front() {
-            visited_count += 1;
-            for &child in &self.nodes[curr].adjacent {
+            order.push(curr);
+            for edge in &self.nodes[curr].adjacent {
+                let child = edge.target;
                 in_degrees[child] -= 1;
                 if in_degrees[child] == 0 {
                     queue.push_back(child);
@@ -239,7 +552,7 @@ impl Graph {
             }
         }
 
-        if visited_count != total {
+        if order.len() != total {
             let cyclic_nodes = in_degrees
                 .iter()
                 .enumerate()
@@ -248,269 +561,83 @@ impl Graph {
             return Err(ValidationError::CycleDetected { cyclic_nodes });
         }
 
-        Ok(())
+        Ok(order)
     }
 
-    /// Executes the entire DAG concurrently with unbounded concurrency.
-    ///
-    /// Aborts execution immediately upon any task error or panic, cooperatively
-    /// notifying and cancelling all in-flight sibling tasks.
-    pub async fn execute_all(&self, ctx: Context) -> Result<(), TaskError> {
-        self.execute_all_bounded(ctx, None).await
+    /// Validates the graph structure to guarantee directed acyclic graph (DAG) invariants.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.topological_order().map(|_| ())
     }
 
-    /// Executes the entire DAG concurrently with an optional limit on concurrent running tasks.
-    pub async fn execute_all_bounded(
-        &self,
-        ctx: Context,
-        max_concurrency: Option<usize>,
-    ) -> Result<(), TaskError> {
-        self.validate()?;
-
-        let total_nodes = self.nodes.len();
-        if total_nodes == 0 {
-            return Ok(());
-        }
-
-        let semaphore = max_concurrency.map(|n| Arc::new(Semaphore::new(n)));
-        let mut live_in_degrees: Vec<usize> = self.nodes.iter().map(|n| n.in_degree).collect();
-        let mut join_set = JoinSet::new();
-        let mut completed_nodes = 0;
-
-        // Spark root nodes (in_degree == 0)
-        for (i, &degree) in live_in_degrees.iter().enumerate() {
-            if degree == 0 {
-                self.spawn_into_set(&mut join_set, i, ctx.clone(), semaphore.clone());
-            }
-        }
-
-        // Orchestrator Loop
-        while let Some(join_result) = join_set.join_next().await {
-            let (finished_idx, task_result) = match join_result {
-                Ok(res) => res,
-                Err(join_err) => {
-                    ctx.cancel();
-                    join_set.abort_all();
-                    if join_err.is_panic() {
-                        return Err(format!("Task panicked: {join_err}").into());
-                    }
-                    return Err(format!("Task aborted: {join_err}").into());
-                }
-            };
-
-            // HALT EXECUTION: If any node fails, cancel the token and abort all running tasks
-            if let Err(err) = task_result {
-                ctx.cancel();
-                join_set.abort_all();
-                return Err(err);
-            }
-
-            completed_nodes += 1;
-            if completed_nodes == total_nodes {
-                break;
-            }
-
-            if let Some(node) = self.nodes.get(finished_idx) {
-                for &child_idx in &node.adjacent {
-                    live_in_degrees[child_idx] -= 1;
-                    if live_in_degrees[child_idx] == 0 {
-                        self.spawn_into_set(
-                            &mut join_set,
-                            child_idx,
-                            ctx.clone(),
-                            semaphore.clone(),
-                        );
-                    }
-                }
-            }
-        }
-
-        if completed_nodes != total_nodes {
-            ctx.cancel();
-            join_set.abort_all();
-            return Err("Execution terminated before all nodes completed".into());
-        }
-
-        Ok(())
-    }
-
-    /// Executes the entire DAG with a timeout deadline.
-    pub async fn execute_all_with_timeout(
-        &self,
-        ctx: Context,
-        timeout_duration: Duration,
-    ) -> Result<(), TaskError> {
-        match tokio::time::timeout(timeout_duration, self.execute_all(ctx.clone())).await {
-            Ok(result) => result,
-            Err(_) => {
-                ctx.cancel();
-                Err(format!("Graph execution timed out after {timeout_duration:?}").into())
-            }
-        }
-    }
-
-    /// Executes reachable nodes starting from a specific node index.
-    pub async fn execute_from(&self, start_index: usize, ctx: Context) -> Result<(), TaskError> {
-        self.execute_from_bounded(start_index, ctx, None).await
-    }
-
-    /// Executes reachable nodes starting from a specific node with an optional concurrency bound.
-    pub async fn execute_from_bounded(
-        &self,
-        start_index: usize,
-        ctx: Context,
-        max_concurrency: Option<usize>,
-    ) -> Result<(), TaskError> {
-        self.validate()?;
-
-        if start_index >= self.nodes.len() {
-            return Err(ValidationError::IndexOutOfBounds {
-                index: start_index,
-                total_nodes: self.nodes.len(),
-            }
-            .into());
-        }
-
-        // 1. Discover reachable subgraph and calculate relative in-degrees
-        let mut relative_in_degrees = vec![0; self.nodes.len()];
-        let mut reachable = vec![false; self.nodes.len()];
-
-        let mut queue = vec![start_index];
-        reachable[start_index] = true;
-
-        let mut head = 0;
-        while head < queue.len() {
-            let curr = queue[head];
-            head += 1;
-
-            if let Some(node) = self.nodes.get(curr) {
-                for &child in &node.adjacent {
-                    relative_in_degrees[child] += 1;
-                    if !reachable[child] {
-                        reachable[child] = true;
-                        queue.push(child);
-                    }
-                }
-            }
-        }
-
-        let total_reachable = queue.len();
-        let semaphore = max_concurrency.map(|n| Arc::new(Semaphore::new(n)));
-        let mut join_set = JoinSet::new();
-        let mut completed_nodes = 0;
-
-        // Start node has relative in-degree 0 for this subgraph run
-        self.spawn_into_set(&mut join_set, start_index, ctx.clone(), semaphore.clone());
-
-        // Orchestrator Loop
-        while let Some(join_result) = join_set.join_next().await {
-            let (finished_idx, task_result) = match join_result {
-                Ok(res) => res,
-                Err(join_err) => {
-                    ctx.cancel();
-                    join_set.abort_all();
-                    if join_err.is_panic() {
-                        return Err(format!("Task panicked: {join_err}").into());
-                    }
-                    return Err(format!("Task aborted: {join_err}").into());
-                }
-            };
-
-            if let Err(err) = task_result {
-                ctx.cancel();
-                join_set.abort_all();
-                return Err(err);
-            }
-
-            completed_nodes += 1;
-            if completed_nodes == total_reachable {
-                break;
-            }
-
-            if let Some(node) = self.nodes.get(finished_idx) {
-                for &child_idx in &node.adjacent {
-                    if reachable[child_idx] {
-                        relative_in_degrees[child_idx] -= 1;
-                        if relative_in_degrees[child_idx] == 0 {
-                            self.spawn_into_set(
-                                &mut join_set,
-                                child_idx,
-                                ctx.clone(),
-                                semaphore.clone(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        if completed_nodes != total_reachable {
-            ctx.cancel();
-            join_set.abort_all();
-            return Err(
-                "Subgraph execution terminated before all reachable nodes completed".into(),
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Helper to spawn a task into a JoinSet with backpressure and cancellation support.
-    fn spawn_into_set(
-        &self,
-        join_set: &mut JoinSet<(usize, Result<(), TaskError>)>,
-        index: usize,
-        ctx: Context,
-        semaphore: Option<Arc<Semaphore>>,
-    ) {
-        if let Some(node) = self.nodes.get(index) {
-            let func = Arc::clone(&node.func);
-
-            join_set.spawn(async move {
-                let _permit = match semaphore {
-                    Some(ref sem) => match sem.acquire().await {
-                        Ok(p) => Some(p),
-                        Err(_) => return (index, Err("Concurrency semaphore closed".into())),
-                    },
-                    None => None,
-                };
-
-                if ctx.is_cancelled() {
-                    return (index, Err("Task cancelled".into()));
-                }
-
-                let result = func(ctx).await;
-                (index, result)
-            });
-        }
-    }
-
-    /// Generates a Mermaid.js diagram string of the DAG.
+    /// Generates a Mermaid.js diagram string of the DAG with escaped node labels.
     pub fn to_mermaid(&self) -> String {
         let mut mermaid = String::from("graph TD\n");
 
         for (i, node) in self.nodes.iter().enumerate() {
+            let retry_badge = if let Some(ref p) = node.retry_policy {
+                format!("<br/>[retries: {}]", p.max_retries)
+            } else {
+                String::new()
+            };
+            let strat_badge = if node.failure_strategy == FailureStrategy::ContinueOnError {
+                "<br/>[continue_on_error]"
+            } else {
+                ""
+            };
             mermaid.push_str(&format!(
-                "    {}[\"{}<br/><i>{}</i>\"]\n",
-                i, node.name, node.description
+                "    {}[\"{}: {}<br/><i>{}</i>{}{}\"]\n",
+                i,
+                escape_mermaid(node.id.as_str()),
+                escape_mermaid(&node.name),
+                escape_mermaid(&node.description),
+                retry_badge,
+                strat_badge
             ));
         }
 
         for (i, node) in self.nodes.iter().enumerate() {
-            for &child_idx in &node.adjacent {
-                mermaid.push_str(&format!("    {} --> {}\n", i, child_idx));
+            for edge in &node.adjacent {
+                let label = if edge.condition.is_some() {
+                    " -- \"[condition]\" --> "
+                } else {
+                    " --> "
+                };
+                mermaid.push_str(&format!("    {}{}{}\n", i, label, edge.target));
             }
         }
 
         mermaid
     }
 
-    /// Prints a text-based topological execution plan to the console
+    /// Formats a text-based topological execution plan.
+    pub fn format_plan(&self) -> Result<String, ValidationError> {
+        let order = self.topological_order()?;
+        let mut out = String::from("Execution Plan:\n");
+        for idx in order {
+            let node = &self.nodes[idx];
+            let retry_str = node
+                .retry_policy
+                .as_ref()
+                .map(|p| format!(" (max retries: {})", p.max_retries))
+                .unwrap_or_default();
+            let strat_str = if node.failure_strategy == FailureStrategy::ContinueOnError {
+                " [ContinueOnError]"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- Task: [{}] {} | Dependencies: {}{}{}\n  Description: {}\n",
+                node.id, node.name, node.in_degree, retry_str, strat_str, node.description
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Prints a text-based topological execution plan to stdout.
     pub fn print_plan(&self) {
-        println!("Execution Plan:");
-        for node in &self.nodes {
-            println!("- Task: {} | Dependencies: {}", node.name, node.in_degree);
-            println!("  Description: {}", node.description);
+        match self.format_plan() {
+            Ok(plan) => print!("{plan}"),
+            Err(err) => println!("Invalid execution plan: {err}"),
         }
     }
 
@@ -521,6 +648,7 @@ impl Graph {
             .collect()
     }
 
+    /// Returns all node indices reachable from `start_index` in BFS order.
     pub fn reachable_from(&self, start_index: usize) -> Vec<usize> {
         if start_index >= self.nodes.len() {
             return Vec::new();
@@ -536,7 +664,8 @@ impl Graph {
         while let Some(index) = queue.pop_front() {
             order.push(index);
             if let Some(node) = self.nodes.get(index) {
-                for &child in &node.adjacent {
+                for edge in &node.adjacent {
+                    let child = edge.target;
                     if child < reachable.len() && !reachable[child] {
                         reachable[child] = true;
                         queue.push_back(child);
@@ -549,191 +678,10 @@ impl Graph {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::time::{Duration, sleep};
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_async_success_execution() {
-        let mut graph = Graph::new("any".into());
-
-        let node_a = graph.add_node(
-            "Save Payload".into(),
-            "Saves the payload".into(),
-            |ctx| async move {
-                sleep(Duration::from_millis(5)).await;
-                ctx.set("step1", "Saved");
-                Ok(())
-            },
-        );
-
-        let node_b = graph.add_node(
-            "Process Data".into(),
-            "Processes the data".into(),
-            |ctx| async move {
-                ctx.set("step2", "Processed");
-                Ok(())
-            },
-        );
-
-        graph.try_add_edge(node_a, node_b).expect("valid edge");
-
-        let ctx = Context::default();
-        let result = graph.execute_all(ctx.clone()).await;
-
-        assert!(result.is_ok());
-        assert_eq!(ctx.get::<String>("step1").as_deref(), Some("Saved"));
-        assert_eq!(ctx.get::<String>("step2").as_deref(), Some("Processed"));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_halt_on_error_and_cancel_siblings() {
-        let mut graph = Graph::new("test-halt".into());
-
-        // Step 1: Fast failing node
-        graph.add_node(
-            "Failing Node".into(),
-            "Fails quickly".into(),
-            |_ctx| async move {
-                sleep(Duration::from_millis(5)).await;
-                Err("Primary payment failed".into())
-            },
-        );
-
-        // Step 2: Sibling node running concurrently that takes longer
-        graph.add_node(
-            "Slow Sibling".into(),
-            "Should be cancelled when sibling fails".into(),
-            |ctx| async move {
-                let token = ctx.cancellation_token.clone();
-                // Cooperative check or long wait
-                tokio::select! {
-                    _ = token.cancelled() => {
-                        // Cleanly cancelled
-                        Ok(())
-                    }
-                    _ = sleep(Duration::from_millis(50)) => {
-                        // Should NEVER reach here because it should be aborted
-                        ctx.set("sibling_completed", true);
-                        Ok(())
-                    }
-                }
-            },
-        );
-
-        let ctx = Context::default();
-        let result = graph.execute_all(ctx.clone()).await;
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().to_string(), "Primary payment failed");
-        // Ensure the slow sibling was cancelled and never wrote its completion flag
-        assert!(!ctx.contains_key("sibling_completed"));
-    }
-
-    #[tokio::test]
-    async fn test_cycle_detection_via_validate() {
-        let mut graph = Graph::new("cycle".into());
-
-        let a = graph.add_node("A".into(), "".into(), |_| async { Ok(()) });
-        let b = graph.add_node("B".into(), "".into(), |_| async { Ok(()) });
-        let c = graph.add_node("C".into(), "".into(), |_| async { Ok(()) });
-
-        // A -> B -> C -> A
-        graph.try_add_edge(a, b).expect("valid edge");
-        graph.try_add_edge(b, c).expect("valid edge");
-        graph.try_add_edge(c, a).expect("valid edge");
-
-        let validation = graph.validate();
-        assert!(validation.is_err());
-        match validation.unwrap_err() {
-            ValidationError::CycleDetected { cyclic_nodes } => {
-                assert_eq!(cyclic_nodes.len(), 3);
-            }
-            other => panic!("Expected CycleDetected, got: {other:?}"),
-        }
-
-        // Executing a cyclic graph should fail before running any task
-        let ctx = Context::default();
-        let res = graph.execute_all(ctx).await;
-        assert!(res.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_edge_and_self_loop_prevention() {
-        let mut graph = Graph::new("edges".into());
-
-        let a = graph.add_node("A".into(), "".into(), |_| async { Ok(()) });
-        let b = graph.add_node("B".into(), "".into(), |_| async { Ok(()) });
-
-        assert_eq!(
-            graph.try_add_edge(a, a),
-            Err(ValidationError::SelfLoop { node: a })
-        );
-
-        assert!(graph.try_add_edge(a, b).is_ok());
-        assert_eq!(
-            graph.try_add_edge(a, b),
-            Err(ValidationError::DuplicateEdge { from: a, to: b })
-        );
-        // in_degree should be exactly 1, not 2
-        assert_eq!(graph.nodes[b].in_degree, 1);
-    }
-
-    #[tokio::test]
-    async fn test_graph_timeout() {
-        let mut graph = Graph::new("timeout".into());
-
-        graph.add_node(
-            "Hanging Task".into(),
-            "Sleeps indefinitely".into(),
-            |_| async move {
-                sleep(Duration::from_secs(10)).await;
-                Ok(())
-            },
-        );
-
-        let ctx = Context::default();
-        let result = graph
-            .execute_all_with_timeout(ctx.clone(), Duration::from_millis(20))
-            .await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("timed out"));
-        assert!(ctx.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn test_concurrency_bounding() {
-        let mut graph = Graph::new("concurrency".into());
-        let running_count = Arc::new(AtomicUsize::new(0));
-        let max_observed = Arc::new(AtomicUsize::new(0));
-
-        for i in 0..10 {
-            let running = running_count.clone();
-            let max_obs = max_observed.clone();
-            graph.add_node(format!("Task {i}"), "".into(), move |_| {
-                let running = running.clone();
-                let max_obs = max_obs.clone();
-                async move {
-                    let current = running.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_obs.fetch_max(current, Ordering::SeqCst);
-                    sleep(Duration::from_millis(15)).await;
-                    running.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            });
-        }
-
-        let ctx = Context::default();
-        // Limit concurrency to at most 2 simultaneous tasks
-        let res = graph.execute_all_bounded(ctx, Some(2)).await;
-
-        assert!(res.is_ok());
-        assert!(
-            max_observed.load(Ordering::SeqCst) <= 2,
-            "Max observed concurrency should never exceed 2"
-        );
-    }
+fn escape_mermaid(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
