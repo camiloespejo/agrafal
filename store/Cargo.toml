@@ -1,0 +1,26 @@
+[package]
+name = "agrafal-store"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+postgres = ["dep:sqlx"]
+
+[dependencies]
+agrafal-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "json",
+    "macros",
+    "migrate",
+], optional = true }
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
