@@ -184,3 +184,39 @@ export function nodeStatusToVisual(status: NodeStatus | undefined): VisualNodeSt
     duration_ms: status.Cancelled.duration_ms,
   };
 }
+
+export interface WatermarkRecord {
+  workflow_name: string;
+  cursor_key: string;
+  cursor_value: string;
+  updated_at_ms: number;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  workflow_name: string;
+  cron: string;
+  input: Record<string, unknown>;
+  paused: boolean;
+  last_triggered_at_ms: number | null;
+  last_run_id: string | null;
+  trigger_count: number;
+}
+
+export interface CreateSchedulePayload {
+  workflow_name: string;
+  cron: string;
+  input?: Record<string, unknown>;
+  paused?: boolean;
+}
+
+export interface ArtifactRef {
+  uri: string;
+  key: string;
+  content_type: string;
+  size_bytes: number;
+  checksum_fnv64: string;
+}
+
+export type InspectorTab = 'node' | 'context' | 'events' | 'timeline';
+export type OpsDrawerTab = 'schedules' | 'watermarks';

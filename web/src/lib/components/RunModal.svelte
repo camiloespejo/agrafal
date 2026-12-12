@@ -20,8 +20,7 @@
     parseError = null;
   });
 
-  function handleSubmit(e: SubmitEvent) {
-    e.preventDefault();
+  function submitPayload() {
     parseError = null;
     let parsed: unknown;
     try {
@@ -40,6 +39,34 @@
       parsed as Record<string, unknown>,
       mode === 'trigger' ? idempotencyKey.trim() || undefined : undefined,
     );
+  }
+
+  function handleSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    submitPayload();
+  }
+
+  function formatJson() {
+    parseError = null;
+    if (!jsonText.trim()) {
+      jsonText = '{}';
+      return;
+    }
+    try {
+      const parsed = JSON.parse(jsonText);
+      jsonText = JSON.stringify(parsed, null, 2);
+    } catch (err) {
+      parseError = err instanceof Error ? err.message : 'Invalid JSON syntax';
+    }
+  }
+
+  function handleTextareaKeydown(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!busy) {
+        submitPayload();
+      }
+    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -94,17 +121,27 @@
         </label>
       {/if}
 
-      <label class="field">
-        <span class="field-label">
-          {mode === 'trigger' ? 'Input Context (JSON)' : 'Context Overrides (JSON)'}
-        </span>
+      <div class="field">
+        <div class="field-header">
+          <label for="run-modal-json" class="field-label">
+            {mode === 'trigger' ? 'Input Context (JSON)' : 'Context Overrides (JSON)'}
+          </label>
+          <div class="field-tools">
+            <span class="shortcut-hint mono">⌘/Ctrl+Enter</span>
+            <button type="button" class="mini-btn mono" onclick={formatJson} disabled={busy}>
+              Format
+            </button>
+          </div>
+        </div>
         <textarea
+          id="run-modal-json"
           class="json-input mono"
           rows="10"
           spellcheck="false"
+          onkeydown={handleTextareaKeydown}
           bind:value={jsonText}
         ></textarea>
-      </label>
+      </div>
 
       {#if parseError}
         <div class="error-box mono">{parseError}</div>
@@ -200,10 +237,46 @@
     gap: 5px;
   }
 
+  .field-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
   .field-label {
     font-size: 11px;
     font-weight: 500;
     color: var(--text-muted);
+  }
+
+  .field-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .shortcut-hint {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .mini-btn {
+    padding: 2px 8px;
+    font-size: 10.5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--text-primary);
+  }
+
+  .mini-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
+  .mini-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .text-input,
